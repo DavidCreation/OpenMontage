@@ -300,7 +300,12 @@ def _fake_npm(monkeypatch, handler):
         calls.append(cmd)
         return handler(cmd)
 
-    monkeypatch.setattr(hf_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+    # No global `hyperframes` binary: exercise the npx path by default.
+    monkeypatch.setattr(
+        hf_mod.shutil,
+        "which",
+        lambda name: None if name == "hyperframes" else f"/usr/bin/{name}",
+    )
     monkeypatch.setattr(hf_mod.subprocess, "run", fake_run)
     monkeypatch.setattr(HyperFramesCompose, "_npm_resolve_cache", None)
     monkeypatch.setattr(HyperFramesCompose, "_cli_probe_cache", None)
@@ -353,6 +358,25 @@ def test_npm_resolve_404_is_still_cached(monkeypatch):
     assert "404" in first["error"]
     assert HyperFramesCompose._resolve_npm_package() is first
     assert len(calls) == 2  # offline probe + npm view, then served from cache
+
+
+def test_global_cli_binary_is_preferred_over_npx(monkeypatch):
+    """A global `npm i -g hyperframes` install must be used directly: on some
+    Windows hosts `npx` alone takes 12-17s and tripped the preflight timeouts."""
+    import tools.video.hyperframes_compose as hf_mod
+
+    calls = _fake_npm(
+        monkeypatch,
+        lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout="0.10.15\n", stderr=""),
+    )
+    monkeypatch.setattr(hf_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    assert HyperFramesCompose._resolve_npm_package() == {"version": "0.10.15"}
+    assert HyperFramesCompose._probe_cli() == {"status": "ok"}
+    assert calls == [
+        ["/usr/bin/hyperframes", "--version"],
+        ["/usr/bin/hyperframes", "doctor", "--json"],
+    ]
 
 
 def test_cli_probe_timeout_is_not_cached(monkeypatch):

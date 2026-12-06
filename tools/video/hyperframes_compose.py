@@ -241,6 +241,7 @@ class HyperFramesCompose(BaseTool):
 
     _NODE_FLOOR_MAJOR = 22
     _NPM_PACKAGE = "hyperframes"  # published npm name (NOT @hyperframes/cli — that's 404)
+    _CLI_PROBE_TIMEOUT_S = 60  # `hyperframes doctor` alone takes ~25s on some Windows hosts
     # Process-level cache for the npm resolve check. Shape:
     #   {"version": "0.4.5"}   → package resolves
     #   {"error": "<short>"}   → resolution failed (offline, unpublished, etc.)
@@ -334,18 +335,37 @@ class HyperFramesCompose(BaseTool):
         return cls._npm_resolve_cache
 
     @classmethod
+    def _cli_prefix(cls, *, offline: bool = False) -> Optional[list[str]]:
+        """Return the command prefix that launches the HyperFrames CLI.
+
+        A globally installed binary (`npm install -g hyperframes`) is preferred:
+        on some Windows machines `npx` alone costs 12-17s per call even with a
+        warm cache, which blew through the preflight timeouts and made an
+        installed runtime look unavailable. Falls back to `npx` (with
+        `--offline` for cache-only lookups, `--yes` otherwise). Returns None
+        when neither is on PATH.
+        """
+        global_bin = shutil.which(cls._NPM_PACKAGE)
+        if global_bin:
+            return [global_bin]
+        npx = shutil.which("npx")
+        if not npx:
+            return None
+        return [npx, "--offline" if offline else "--yes", cls._NPM_PACKAGE]
+
+    @classmethod
     def _cached_cli_version(cls) -> Optional[str]:
-        """Return the CLI version from the local npx cache, or None.
+        """Return the CLI version from a global install or the npx cache, or None.
 
         `--offline` makes npm fail fast with ENOTCACHED instead of touching
         the network, so this costs well under a second on a cold cache.
         """
-        npx = shutil.which("npx")
-        if not npx:
+        prefix = cls._cli_prefix(offline=True)
+        if not prefix:
             return None
         try:
             proc = subprocess.run(
-                [npx, "--offline", cls._NPM_PACKAGE, "--version"],
+                [*prefix, "--version"],
                 capture_output=True,
                 text=True,
                 timeout=15,
@@ -369,21 +389,25 @@ class HyperFramesCompose(BaseTool):
         if cls._cli_probe_cache is not None:
             return cls._cli_probe_cache
 
-        npx = shutil.which("npx")
-        if not npx:
+        prefix = cls._cli_prefix()
+        if not prefix:
             cls._cli_probe_cache = {"error": "npx not on PATH"}
             return cls._cli_probe_cache
 
+        # `doctor` checks Chrome, FFmpeg, Docker, etc.; it alone can take
+        # 20-25s on Windows, so the limit leaves headroom. Success is cached
+        # for the process, so the cost is paid once per preflight.
+        timeout = cls._CLI_PROBE_TIMEOUT_S
         try:
             proc = subprocess.run(
-                [npx, "--yes", cls._NPM_PACKAGE, "doctor", "--json"],
+                [*prefix, "doctor", "--json"],
                 capture_output=True,
                 text=True,
-                timeout=20,
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired:
             # Not cached: a slow run says nothing about whether the CLI works.
-            return {"error": "doctor timed out after 20s"}
+            return {"error": f"doctor timed out after {timeout}s"}
         except (OSError, subprocess.SubprocessError) as exc:
             return {"error": f"doctor failed: {type(exc).__name__}"}
 
@@ -1387,19 +1411,16 @@ class HyperFramesCompose(BaseTool):
         timeout: int,
         check: bool,
     ) -> subprocess.CompletedProcess:
-        """Invoke `npx hyperframes <args>` with the right Windows quirks.
+        """Invoke the HyperFrames CLI (global binary, else `npx hyperframes`).
 
         We intentionally bypass `self.run_command` here because we do NOT
         want to raise CalledProcessError on non-zero exits — the caller
-        parses lint/validate/render exit codes itself.
+        parses lint/validate/render exit codes itself. `_cli_prefix` returns
+        paths resolved by `shutil.which`, so Windows `.cmd` wrappers run
+        without shell=True.
         """
-        cmd = ["npx", "--yes", "hyperframes", *args]
-        # On Windows, resolve the .cmd wrapper so subprocess can find it
-        # without shell=True.
-        if os.name == "nt":
-            resolved = shutil.which(cmd[0])
-            if resolved:
-                cmd[0] = resolved
+        prefix = self._cli_prefix() or ["npx", "--yes", self._NPM_PACKAGE]
+        cmd = [*prefix, *args]
         try:
             return subprocess.run(
                 cmd,
